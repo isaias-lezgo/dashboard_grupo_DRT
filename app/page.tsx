@@ -678,7 +678,11 @@ export default function DashboardPage() {
         {/* Ocho pestañas no caben en un teléfono: la fila se desplaza en vez de
             apretarse hasta romper las etiquetas. */}
         <div className="flex items-center gap-3">
-        <div className="flex min-w-0 flex-1 gap-5 overflow-x-auto sm:gap-8">
+        {/* overflow-x-auto vuelve "auto" también el eje vertical, y el subrayado
+            de la pestaña activa (-bottom-px) desbordaba 1px: eso pintaba una
+            barra de scroll vertical. pb-px/-mb-px le da ese pixel sin mover la
+            fila; las barras se ocultan (la fila se sigue desplazando). */}
+        <div className="-mb-px flex min-w-0 flex-1 gap-5 overflow-x-auto overflow-y-hidden pb-px [scrollbar-width:none] sm:gap-8 [&::-webkit-scrollbar]:hidden">
           {[
             ...PANEL_TABS.map((id) => ({
               id: id as DashboardTab,
