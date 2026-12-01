@@ -339,6 +339,12 @@ export interface DashboardPayload {
   /** Datasets that came back incomplete or empty. Optional so a `data` frame
    *  from an older deploy (a tab left open through a release) still parses. */
   warnings?: SyncWarning[]
+  /**
+   * Solo en el frame que sale del caché: hay un sync corriendo en segundo plano
+   * y este payload será reemplazado. Lo agrega la ruta al responder; nunca se
+   * guarda en Postgres.
+   */
+  backgroundRefresh?: boolean
   meta: {
     totalContacts: number
     totalOpportunities: number

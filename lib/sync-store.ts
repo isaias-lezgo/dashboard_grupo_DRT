@@ -129,6 +129,32 @@ export async function releaseSlot(
   `;
 }
 
+/**
+ * El estado del slot SIN el payload: cuándo se trajo el dato y si hay un sync
+ * con el candado tomado. Es lo que sondea el navegador mientras corre el
+ * refresco en segundo plano, así que no debe descomprimir (ni leer) el bytea.
+ * "Tomado" usa la misma caducidad que claimSlot: un candado huérfano de una
+ * función que murió no debe leerse como "sigue actualizando".
+ */
+export async function readSlotStatus(
+  client: ClientConfig,
+  slot: SyncSlot,
+): Promise<{ syncedAt: string | null; refreshing: boolean }> {
+  const rows = await getSql()`
+    SELECT synced_at,
+           octet_length(payload) AS bytes,
+           (sync_started_at IS NOT NULL
+             AND sync_started_at >= now() - make_interval(mins => ${LOCK_TIMEOUT_MINUTES})) AS refreshing
+      FROM project_sync WHERE project_id = ${rowKey(client, slot)}
+  `;
+  if (rows.length === 0) return { syncedAt: null, refreshing: false };
+  return {
+    // Una fila sembrada por claimSlot (payload vacío) todavía no tiene dato.
+    syncedAt: Number(rows[0].bytes) > 0 ? new Date(rows[0].synced_at).toISOString() : null,
+    refreshing: Boolean(rows[0].refreshing),
+  };
+}
+
 // --- El slot del dashboard, con las firmas de siempre.
 
 export function readSync(
@@ -149,4 +175,10 @@ export function claimSync(client: ClientConfig): Promise<boolean> {
 
 export function releaseSync(client: ClientConfig, error?: string): Promise<void> {
   return releaseSlot(client, "dashboard", error);
+}
+
+export function readSyncStatus(
+  client: ClientConfig,
+): Promise<{ syncedAt: string | null; refreshing: boolean }> {
+  return readSlotStatus(client, "dashboard");
 }

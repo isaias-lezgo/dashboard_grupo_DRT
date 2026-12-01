@@ -18,6 +18,7 @@ import {
   writeSync,
   claimSync,
   releaseSync,
+  readSyncStatus,
   readSlot,
   writeSlot,
   claimSlot,
@@ -104,9 +105,23 @@ async function main() {
   assert.equal(never, null);
 
   // --- el candado: el segundo no se lo lleva mientras el primero lo tiene
+  assert.equal((await readSyncStatus(A)).refreshing, false, "sin candado no hay refresco en curso");
   assert.equal(await claimSync(A), true, "el primer claim gana");
   assert.equal(await claimSync(A), false, "el segundo claim se rechaza mientras esté tomado");
+  {
+    // El estado es lo que sondea el navegador: con el candado tomado dice
+    // "actualizando" y conserva la fecha del último dato bueno.
+    const st = await readSyncStatus(A);
+    assert.equal(st.refreshing, true, "con el candado tomado el estado es 'actualizando'");
+    assert.ok(st.syncedAt, "el estado conserva la fecha del payload mientras se refresca");
+    assert.deepEqual(
+      await readSyncStatus(B).then((x) => x.refreshing),
+      false,
+      "el candado de A no marca a B como actualizando",
+    );
+  }
   await releaseSync(A);
+  assert.equal((await readSyncStatus(A)).refreshing, false, "al soltarlo deja de estar actualizando");
   assert.equal(await claimSync(A), true, "vuelve a ser tomable tras soltarlo");
   await releaseSync(A, "boom");
 

@@ -38,13 +38,22 @@ export async function GET(req: Request) {
 
   if (cached) {
     // Camino caliente: un solo frame, sin progreso, sin GHL. Este es el punto.
-    const body = enc({ type: "data", ...cached.payload });
+    let backgroundRefresh = false;
     if (isStale(cached.syncedAt)) {
+      // El candado se toma ANTES de responder (una ida a Postgres) para que el
+      // frame pueda decirle al navegador, sin carrera, que hay un refresco en
+      // curso: con el claim dentro de after() el primer sondeo de estado podía
+      // llegar antes que el candado y leer "nadie está actualizando".
+      const claim = await claimQuietly(client);
       // after() corre una vez que la respuesta salió completa, así que el
       // usuario nunca espera esto. Sin after(), la función se destruye al
       // cerrarse la respuesta y el refresco simplemente nunca ocurre.
-      after(() => refreshInBackground(client));
+      if (claim === "claimed") after(() => refreshInBackground(client));
+      // "busy" = otra visita ya lo está refrescando: para ESTE navegador
+      // también hay una actualización en camino.
+      backgroundRefresh = claim !== "error";
     }
+    const body = enc({ type: "data", ...cached.payload, backgroundRefresh });
     return ndjson(body);
   }
 
@@ -86,14 +95,30 @@ function ndjson(body: BodyInit): Response {
   });
 }
 
+// La fila pesa varios MB y viaja por HTTP: a veces la conexión se corta a media
+// descarga ("terminated" / UND_ERR_SOCKET). Un corte NO es "no hay caché", y
+// tratarlo así mandaba al usuario a la pantalla de sync en vivo — minutos de
+// espera, y un segundo sync contra GHL si ya corría el refresco — teniendo un
+// payload perfectamente bueno en la base. Se reintenta antes de rendirse; una
+// fila ausente (null) no se reintenta, porque esa sí es una respuesta.
+const CACHE_READ_ATTEMPTS = 3;
+
 async function readCache(client: ClientConfig) {
   if (!isDbConfigured()) return null;
-  try {
-    return await readSync(client);
-  } catch (err) {
-    console.error("[cache] read failed, falling back to a live sync:", err);
-    return null;
+  for (let attempt = 1; attempt <= CACHE_READ_ATTEMPTS; attempt++) {
+    try {
+      return await readSync(client);
+    } catch (err) {
+      const last = attempt === CACHE_READ_ATTEMPTS;
+      console.error(
+        `[cache] read failed (intento ${attempt}/${CACHE_READ_ATTEMPTS})${last ? ", falling back to a live sync" : ", reintentando"}:`,
+        err,
+      );
+      if (last) return null;
+      await new Promise((r) => setTimeout(r, 300 * attempt));
+    }
   }
+  return null;
 }
 
 // Una escritura de caché nunca debe romper una respuesta que el usuario ya tiene.
@@ -122,17 +147,24 @@ async function preserveMetaAds(client: ClientConfig, payload: DashboardPayload):
   return payload;
 }
 
-// Corre después de la respuesta. Nada de aquí puede llegarle al usuario, así que
-// todo camino de falla termina en un log — pero el candado DEBE soltarse pase lo
-// que pase, o el cliente deja de refrescarse hasta que expire el timeout de 10
-// minutos.
-async function refreshInBackground(client: ClientConfig) {
-  let claimed = false;
+// Dos personas abriendo el mismo panel viejo a la vez deben producir un sync,
+// no dos: el que no gana el candado recibe "busy". Una base caída es "error" y
+// simplemente no hay refresco — el caché nunca es una dependencia.
+async function claimQuietly(client: ClientConfig): Promise<"claimed" | "busy" | "error"> {
   try {
-    claimed = await claimSync(client);
-    // Alguien más ya está sincronizando: dos personas abriendo el mismo panel
-    // viejo a la vez deben producir un sync, no dos.
-    if (!claimed) return;
+    return (await claimSync(client)) ? "claimed" : "busy";
+  } catch (err) {
+    console.error("[cache] claim failed, skipping the background refresh:", err);
+    return "error";
+  }
+}
+
+// Corre después de la respuesta, con el candado YA tomado por GET(). Nada de
+// aquí puede llegarle al usuario, así que todo camino de falla termina en un
+// log — pero el candado DEBE soltarse pase lo que pase, o el cliente deja de
+// refrescarse hasta que expire el timeout de 10 minutos.
+async function refreshInBackground(client: ClientConfig) {
+  try {
     const payload = await preserveMetaAds(client, await syncProject(client));
     // writeSync limpia sync_started_at él solo, así que el camino feliz no
     // necesita releaseSync.
@@ -140,10 +172,8 @@ async function refreshInBackground(client: ClientConfig) {
     console.log(`[cache] ${client.id} refrescado en segundo plano`);
   } catch (err) {
     console.error(`[cache] background refresh failed for ${client.id}:`, err);
-    if (claimed) {
-      // Suelta el candado SIN tocar el payload: el último caché bueno se queda,
-      // porque un dashboard de hace una hora le gana a ningún dashboard.
-      await releaseSync(client, err instanceof Error ? err.message : String(err)).catch(() => {});
-    }
+    // Suelta el candado SIN tocar el payload: el último caché bueno se queda,
+    // porque un dashboard de hace una hora le gana a ningún dashboard.
+    await releaseSync(client, err instanceof Error ? err.message : String(err)).catch(() => {});
   }
 }

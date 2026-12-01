@@ -47,6 +47,9 @@ const INITIAL_STEPS: StepMap = {
 // que los componentes sigan importando `DashboardData` de este hook.
 export type DashboardData = DashboardPayload;
 
+const BACKGROUND_REFRESH_POLL_MS = 5_000;
+const BACKGROUND_REFRESH_TIMEOUT_MS = 11 * 60 * 1000;
+
 export function useDashboardData(params?: {
   startDate?: string;
   endDate?: string;
@@ -58,6 +61,10 @@ export function useDashboardData(params?: {
   const [locationName, setLocationName] = useState<string>("");
   const [steps, setSteps] = useState<StepMap>(INITIAL_STEPS);
   const [elapsedMs, setElapsedMs] = useState(0);
+  // El caché sirvió un payload viejo y el servidor lo está refrescando después
+  // de responder. Mientras sea true el panel sondea el estado y, al terminar,
+  // cambia los datos en pantalla sin recargar (ver el efecto de abajo).
+  const [backgroundRefresh, setBackgroundRefresh] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const startedAtRef = useRef<number>(Date.now());
   // Wall-clock of the last `step` frame. A sync that stops producing steps is
@@ -83,6 +90,8 @@ export function useDashboardData(params?: {
 
     setIsLoading(true);
     setIsError(false);
+    // Una carga nueva reemplaza a la espera del refresco en segundo plano.
+    setBackgroundRefresh(false);
     setProgress("Iniciando sincronización…");
     setSteps(INITIAL_STEPS);
     startedAtRef.current = Date.now();
@@ -108,6 +117,7 @@ export function useDashboardData(params?: {
       // after login). Otherwise a stale fetch can clobber the newer one's state.
       if (ctrl.signal.aborted) return;
       setData(result);
+      setBackgroundRefresh(Boolean(result.backgroundRefresh));
       if (result.locationName) setLocationName(result.locationName);
       setProgress("");
     } catch (err) {
@@ -131,6 +141,74 @@ export function useDashboardData(params?: {
       abortRef.current?.abort();
     };
   }, [load, startDate, endDate]);
+
+  // Refresco en segundo plano: el servidor ya está sincronizando (after() en la
+  // ruta) y aquí solo se espera a que termine. Se sondea /api/dashboard/status
+  // — una fila sin payload — y cuando el candado se suelta se vuelve a pedir el
+  // panel, que ahora sale del caché recién escrito. Esa segunda carga NO pasa
+  // por load(): no enciende isLoading ni reinicia los pasos, así que el panel
+  // se queda en pantalla y los datos simplemente cambian debajo.
+  // En un ref y no en las dependencias: el propio cambio de datos movería la
+  // fecha, re-correría el efecto y abortaría la carga que lo provocó.
+  const shownFetchedAtRef = useRef<string | undefined>(undefined);
+  shownFetchedAtRef.current = data?.meta?.fetchedAt;
+  useEffect(() => {
+    if (!backgroundRefresh) return;
+    const ctrl = new AbortController();
+    const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = () => {
+      if (!ctrl.signal.aborted) setBackgroundRefresh(false);
+    };
+
+    const swapIn = async () => {
+      try {
+        const next = await fetchStream<DashboardData>("/api/dashboard", () => {}, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        setData(next);
+        if (next.locationName) setLocationName(next.locationName);
+      } catch {
+        // Lo que está en pantalla sigue siendo válido; se queda.
+      }
+      // Pase lo que pase se deja de esperar: aunque el payload nuevo llegara
+      // marcado otra vez, encadenar esperas dejaría el botón bloqueado sin fin.
+      finish();
+    };
+
+    const poll = async () => {
+      if (ctrl.signal.aborted) return;
+      // El candado del servidor caduca a los 10 min; pasado eso ya no hay nada
+      // que esperar.
+      if (Date.now() - startedAt > BACKGROUND_REFRESH_TIMEOUT_MS) return finish();
+      try {
+        const res = await fetch("/api/dashboard/status", { signal: ctrl.signal, cache: "no-store" });
+        if (res.ok) {
+          const st = (await res.json()) as { syncedAt: string | null; refreshing: boolean };
+          if (ctrl.signal.aborted) return;
+          if (!st.refreshing) {
+            const shownFetchedAt = shownFetchedAtRef.current;
+            const newer =
+              st.syncedAt != null &&
+              (!shownFetchedAt || new Date(st.syncedAt).getTime() > new Date(shownFetchedAt).getTime());
+            // Candado suelto sin dato más nuevo = el refresco falló: el servidor
+            // conservó el último caché bueno, que es el que ya está en pantalla.
+            return newer ? swapIn() : finish();
+          }
+        }
+      } catch {
+        if (ctrl.signal.aborted) return;
+        // Un sondeo fallido no dice nada del sync; se reintenta en el siguiente.
+      }
+      timer = setTimeout(poll, BACKGROUND_REFRESH_POLL_MS);
+    };
+
+    timer = setTimeout(poll, BACKGROUND_REFRESH_POLL_MS);
+    return () => {
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [backgroundRefresh]);
 
   // Drives the elapsed-time readout and stall detection. Runs only while
   // loading, so an idle dashboard carries no timer.
@@ -176,6 +254,7 @@ export function useDashboardData(params?: {
     elapsedMs,
     stalled,
     liveSync,
+    backgroundRefresh,
     refresh,
   };
 }

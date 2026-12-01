@@ -152,6 +152,79 @@ function relativeAge(fetchedAt: string, _tick: number): string {
   return days === 1 ? "hace 1 día" : `hace ${days} días`
 }
 
+const BACKGROUND_REFRESH_HINT =
+  "Se están trayendo datos nuevos del CRM. Al terminar se cambian solos en pantalla; no hace falta recargar la página."
+
+/**
+ * El estado de la sincronización junto al botón "Actualizar". Tres caras: una
+ * carga en curso (el progreso del sync), el refresco en segundo plano (la
+ * leyenda, visible también en móvil porque explica por qué el botón está
+ * bloqueado) y el reposo ("Actualizado hace X"). `tone` es el fondo donde vive:
+ * la barra oscura de marca o la fila clara de pestañas cuando va en iframe.
+ */
+function SyncStatusLabel({
+  isLoading,
+  backgroundRefresh,
+  progress,
+  fetchedAt,
+  nowTick,
+  tone,
+}: {
+  isLoading: boolean
+  backgroundRefresh: boolean
+  progress: string
+  fetchedAt?: string
+  nowTick: number
+  tone: "dark" | "light"
+}) {
+  const dark = tone === "dark"
+  if (backgroundRefresh && !isLoading) {
+    // La edad va a la vista, no solo en el tooltip: lo que el usuario necesita
+    // saber mientras espera es de cuándo es lo que está leyendo.
+    const age = fetchedAt ? relativeAge(fetchedAt, nowTick) : null
+    return (
+      <span
+        role="status"
+        title={BACKGROUND_REFRESH_HINT}
+        className={cn(
+          "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium",
+          dark
+            ? "border-white/15 bg-white/[0.07] text-white"
+            : "border-border bg-muted text-foreground",
+        )}
+      >
+        <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden />
+        {age ? (
+          <>
+            <span className="sm:hidden">Datos de {age} · actualizando…</span>
+            <span className="hidden sm:inline">Datos de {age} · actualizando en segundo plano…</span>
+          </>
+        ) : (
+          <>
+            <span className="sm:hidden">Actualizando…</span>
+            <span className="hidden sm:inline">Actualizando en segundo plano…</span>
+          </>
+        )}
+      </span>
+    )
+  }
+  const text = isLoading
+    ? progress || "Sincronizando…"
+    : fetchedAt
+      ? `Actualizado ${relativeAge(fetchedAt, nowTick)}`
+      : ""
+  return (
+    <span
+      className={cn(
+        "hidden text-[11px] tabular-nums sm:inline",
+        dark ? "text-white/55" : "text-muted-foreground",
+      )}
+    >
+      {text}
+    </span>
+  )
+}
+
 export default function DashboardPage() {
   const { resolvedTheme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
@@ -161,6 +234,18 @@ export default function DashboardPage() {
   const [nowTick, setNowTick] = useState(0)
 
   useEffect(() => { setMounted(true) }, [])
+
+  // Dentro de un iframe (el panel incrustado en el CRM) la barra de marca
+  // sobra: el CRM ya trae la suya. Se decide tras montar — en el servidor no
+  // hay `window` — y un `window.top` inaccesible también cuenta como iframe.
+  const [embedded, setEmbedded] = useState(false)
+  useEffect(() => {
+    try {
+      setEmbedded(window.self !== window.top)
+    } catch {
+      setEmbedded(true)
+    }
+  }, [])
 
   useEffect(() => {
     const id = setInterval(() => setNowTick((n) => n + 1), 60_000)
@@ -179,6 +264,7 @@ export default function DashboardPage() {
     elapsedMs,
     stalled,
     liveSync,
+    backgroundRefresh,
     refresh,
   } = useDashboardData({})
   const { messages } = useConversationsData()
@@ -432,6 +518,9 @@ export default function DashboardPage() {
   const availableTags = data?.tags ?? []
 
   const isInitialLoad = isLoading && !data
+  // Con un refresco corriendo en el servidor, uno manual lanzaría un segundo
+  // sync contra GHL a la vez: los dos se ahogarían en 429.
+  const refreshLocked = isLoading || backgroundRefresh
 
   return (
     <>
@@ -449,7 +538,9 @@ export default function DashboardPage() {
       )}
     </AnimatePresence>
     <div className="flex min-h-screen flex-col bg-background">
-      {/* Header */}
+      {/* Header — fuera cuando el panel va incrustado en el CRM; el estado de
+          la sincronización y "Actualizar" pasan entonces a la fila de pestañas. */}
+      {!embedded && (
       <header className="border-b border-[#335577]/20 bg-[#0D172F] px-4 py-3 text-white shadow-none sm:px-6 sm:py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
           <div className="flex min-w-0 items-center gap-3">
@@ -516,13 +607,14 @@ export default function DashboardPage() {
                 </div>
               </TooltipProvider>
             )}
-            <span className="hidden text-[11px] tabular-nums text-white/55 sm:inline">
-              {isLoading
-                ? (progress || "Sincronizando…")
-                : data?.meta?.fetchedAt
-                  ? `Actualizado ${relativeAge(data.meta.fetchedAt, nowTick)}`
-                  : ""}
-            </span>
+            <SyncStatusLabel
+              isLoading={isLoading}
+              backgroundRefresh={backgroundRefresh}
+              progress={progress}
+              fetchedAt={data?.meta?.fetchedAt}
+              nowTick={nowTick}
+              tone="dark"
+            />
 
             <MetaConnectionPill warnings={data?.warnings ?? []} onConnected={() => refresh()} />
 
@@ -531,7 +623,8 @@ export default function DashboardPage() {
               size="sm"
               className="h-8 gap-1.5 rounded-lg text-xs font-medium"
               onClick={() => refresh()}
-              disabled={isLoading}
+              disabled={refreshLocked}
+              title={backgroundRefresh ? BACKGROUND_REFRESH_HINT : undefined}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
               <span className="hidden sm:inline">Actualizar</span>
@@ -571,6 +664,7 @@ export default function DashboardPage() {
           </div>
         </div>
       </header>
+      )}
 
       {data?.warnings && data.warnings.length > 0 && (
         <SyncWarningBanner
@@ -583,7 +677,8 @@ export default function DashboardPage() {
       <nav className="border-b border-border bg-card px-4 sm:px-6" aria-label="Vistas del panel">
         {/* Ocho pestañas no caben en un teléfono: la fila se desplaza en vez de
             apretarse hasta romper las etiquetas. */}
-        <div className="flex gap-5 overflow-x-auto sm:gap-8">
+        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 gap-5 overflow-x-auto sm:gap-8">
           {[
             ...PANEL_TABS.map((id) => ({
               id: id as DashboardTab,
@@ -605,7 +700,7 @@ export default function DashboardPage() {
                 type="button"
                 onClick={() => setActiveTab(id)}
                 className={cn(
-                  "relative flex items-center gap-2 py-3 text-sm font-medium transition-colors duration-200",
+                  "relative flex shrink-0 items-center gap-2 whitespace-nowrap py-3 text-sm font-medium transition-colors duration-200",
                   active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -633,6 +728,30 @@ export default function DashboardPage() {
               </button>
             )
           })}
+        </div>
+        {embedded && (
+          <div className="flex shrink-0 items-center gap-2 py-1.5">
+            <SyncStatusLabel
+              isLoading={isLoading}
+              backgroundRefresh={backgroundRefresh}
+              progress={progress}
+              fetchedAt={data?.meta?.fetchedAt}
+              nowTick={nowTick}
+              tone="light"
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 rounded-lg text-xs font-medium"
+              onClick={() => refresh()}
+              disabled={refreshLocked}
+              title={backgroundRefresh ? BACKGROUND_REFRESH_HINT : undefined}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`} />
+              <span className="hidden sm:inline">Actualizar</span>
+            </Button>
+          </div>
+        )}
         </div>
       </nav>
 
